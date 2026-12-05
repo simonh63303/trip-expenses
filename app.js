@@ -9,13 +9,14 @@ const DEFAULT_CATEGORIES = ['Food', 'Transport', 'Lodging', 'Activities', 'Shopp
 // ---------- Storage ----------
 
 function freshState() {
-  return { version: 1, home: 'USD', trips: [], expenses: [], categories: [...DEFAULT_CATEGORIES], activeTripId: null };
+  return { version: 1, home: 'USD', trips: [], expenses: [], settlements: [], categories: [...DEFAULT_CATEGORIES], activeTripId: null };
 }
 
 // Brings saved data up to date: adds the Everyday trip and the Uncategorized category
 // if they're missing, so data from older versions keeps working.
 function migrate(s) {
   if (!s.categories.includes(UNCAT)) s.categories.push(UNCAT);
+  if (!Array.isArray(s.settlements)) s.settlements = []; // paybacks between people, added with splitting
   if (!s.trips.some(t => t.id === EVERYDAY)) {
     s.trips.unshift({ id: EVERYDAY, name: 'Everyday', start: '', end: '', currency: s.home, builtin: true });
   }
@@ -105,13 +106,69 @@ function cost(e) {
   return (e.category === CASH ? 0 : e.homeAmount) + (e.homeFee || 0) + markup(e);
 }
 
+// ----- Splitting with other people -----
+// An expense may have `paidBy` (a person id, or ME) and `split` (the ids sharing it,
+// equally). With no split, the expense is all yours, as before splitting existed.
+const ME = 'me';
+
+// Your part of an expense: all of it, an equal share, or none if you weren't in the split.
+function shareFraction(e) {
+  if (!e.split || !e.split.length) return 1;
+  return e.split.includes(ME) ? 1 / e.split.length : 0;
+}
+
+// What an expense cost you, after splitting. Every total in the app adds this up.
+const shareOf = e => cost(e) * shareFraction(e);
+
+const people = trip => [{ id: ME, name: 'You' }, ...(trip?.people || [])];
+const personName = (trip, id) => people(trip).find(p => p.id === id)?.name || 'Someone';
+
+// Each person's balance on a trip: what they paid for shared expenses, minus their
+// shares, adjusted by paybacks. Positive means they're owed money.
+function balances(trip) {
+  const net = Object.fromEntries(people(trip).map(p => [p.id, 0]));
+  for (const e of state.expenses) {
+    if (e.tripId !== trip.id || !e.split?.length) continue;
+    const c = cost(e), payer = e.paidBy || ME;
+    net[payer] = (net[payer] || 0) + c;
+    for (const p of e.split) net[p] = (net[p] || 0) - c / e.split.length;
+  }
+  for (const x of state.settlements) {
+    if (x.tripId !== trip.id) continue;
+    net[x.from] = (net[x.from] || 0) + x.amount;
+    net[x.to] = (net[x.to] || 0) - x.amount;
+  }
+  return net;
+}
+
+// The fewest payments that settle everyone: whoever owes most pays whoever is owed most.
+function settleUp(net) {
+  const owe = [], owed = [];
+  for (const [id, v] of Object.entries(net)) {
+    const c = Math.round(v * 100);
+    if (c < 0) owe.push({ id, c: -c }); else if (c > 0) owed.push({ id, c });
+  }
+  const pays = [];
+  while (owe.length && owed.length) {
+    owe.sort((a, b) => b.c - a.c); owed.sort((a, b) => b.c - a.c);
+    const a = owe[0], b = owed[0], c = Math.min(a.c, b.c);
+    pays.push({ from: a.id, to: b.id, amount: c / 100 });
+    a.c -= c; b.c -= c;
+    if (!a.c) owe.shift();
+    if (!b.c) owed.shift();
+  }
+  return pays;
+}
+
+// Totals count your share only. Withdrawn cash can't be split, so it stays whole.
 function totals(expenses) {
   let spend = 0, fees = 0, cash = 0, bank = 0, checked = 0;
   for (const e of expenses) {
-    spend += cost(e);
-    fees += e.homeFee || 0;
+    const f = shareFraction(e);
+    spend += cost(e) * f;
+    fees += (e.homeFee || 0) * f;
     if (e.category === CASH) cash += e.homeAmount;
-    if (e.statementAmount != null) { bank += markup(e); checked++; }
+    if (e.statementAmount != null) { bank += markup(e) * f; checked++; }
   }
   return { spend, fees, cash, bank, checked };
 }
@@ -242,6 +299,8 @@ function resetExpenseForm() {
   $('scanDetails').hidden = true;
   $('scanDetails').open = false;
   $('expTrip').innerHTML = tripOptions(trip?.id);
+  $('splitOn').checked = false;
+  splitWith = new Set();
   $('editId').value = '';
   $('addTitle').textContent = 'Add expense';
   $('saveBtn').textContent = 'Save expense';
@@ -251,6 +310,7 @@ function resetExpenseForm() {
   $('date').value = todayStr();
   toggleFee();
   setRateField();
+  renderSplitUI();
 }
 
 function renderAddView() {
@@ -280,9 +340,12 @@ $('date').addEventListener('change', () => {
   if (!$('editId').value && !rateTouched) setRateField();
 });
 $('rateForDate').addEventListener('click', () => { rateTouched = false; setRateField(); });
-$('category').addEventListener('change', toggleFee);
+$('category').addEventListener('change', () => { toggleFee(); renderSplitUI(); });
 // A new expense takes the chosen trip's currency; an edit keeps its own.
 $('expTrip').addEventListener('change', () => {
+  $('splitOn').checked = false; // people differ per trip, so start the split again
+  splitWith = new Set();
+  renderSplitUI();
   if ($('editId').value) return;
   const t = tripById($('expTrip').value);
   if (t) { $('currency').value = t.currency; rateTouched = false; setRateField(); }
@@ -338,6 +401,10 @@ $('expenseForm').addEventListener('submit', async e => {
     homeFee: round2(atmFee / rate),
     statementAmount, // what the bank actually charged, in home currency (null until entered)
   };
+  const split = readSplit(trip, category);
+  if (!split) return;
+  Object.assign(expense, split);
+  if ((expense.paidBy || ME) !== ME) expense.statementAmount = null; // not on your statement
 
   if (editId) state.expenses = state.expenses.map(x => x.id === editId ? expense : x);
   else state.expenses.push(expense);
@@ -375,6 +442,7 @@ function editExpense(id, from = 'trips') {
   fillSelect($('category'), state.categories, x.category);
   fillSelect($('currency'), Rates.currencies(), x.currency);
   $('expTrip').innerHTML = tripOptions(x.tripId);
+  renderSplitUI(x);
   $('amount').value = x.amount;
   $('atmFee').value = x.atmFee || '';
   $('date').value = x.date;
@@ -700,6 +768,7 @@ function fillFromScan(r, text) {
   $('expTrip').value = EVERYDAY;
   fillSelect($('currency'), Rates.currencies(), everyday.currency);
   fillSelect($('category'), state.categories, UNCAT);
+  renderSplitUI();
   $('amount').value = r.amount ?? '';
   $('date').value = r.date || todayStr();
   $('note').value = r.merchant;
@@ -809,6 +878,83 @@ $('sortList').addEventListener('change', ev => {
   toast(`Moved to ${tripById(x.tripId)?.name || 'trip'}`);
 });
 
+// ----- Split controls on the expense form -----
+
+let splitWith = new Set(); // who shares the expense being entered
+
+// e.g. "split 3 ways · Alex paid", for expense lists. '' when not split.
+function splitText(e) {
+  if (!e.split?.length) return '';
+  const trip = tripById(e.tripId);
+  const payer = e.paidBy || ME;
+  return `split ${e.split.length} way${e.split.length > 1 ? 's' : ''}${payer === ME ? '' : ` · ${personName(trip, payer)} paid`}`;
+}
+
+// Shows the split controls when the chosen trip has other people. `x` loads a saved expense.
+function renderSplitUI(x) {
+  const trip = tripById($('expTrip').value);
+  const show = !!trip?.people?.length && $('category').value !== CASH;
+  $('splitWrap').hidden = !show;
+  if (x) {
+    $('splitOn').checked = !!x.split?.length;
+    splitWith = new Set(x.split || []);
+  }
+  if (!show) return;
+  const ids = people(trip).map(p => p.id);
+  const payer = x ? (x.paidBy || ME) : ($('paidBy').value || ME);
+  $('paidBy').innerHTML = people(trip).map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('');
+  $('paidBy').value = ids.includes(payer) ? payer : ME;
+  if ($('splitOn').checked && !splitWith.size) splitWith = new Set(ids); // default: everyone
+  $('splitWith').innerHTML = people(trip).map(p => {
+    const on = splitWith.has(p.id);
+    return `<button type="button" data-person="${p.id}" aria-pressed="${on}"${on ? ' class="on"' : ''}>${esc(p.name)}</button>`;
+  }).join('');
+  $('splitBox').hidden = !$('splitOn').checked;
+  updateSplitInfo();
+}
+
+function updateSplitInfo() {
+  if ($('splitWrap').hidden || !$('splitOn').checked) return;
+  const trip = tripById($('expTrip').value);
+  const amt = parseFloat($('amount').value) || 0;
+  const rate = $('currency').value === state.home ? 1 : parseFloat($('rate').value);
+  const home = rate > 0 ? amt / rate : 0;
+  const n = splitWith.size;
+  const payer = $('paidBy').value;
+  if (!n) { $('splitInfo').textContent = 'Tap who shared it.'; return; }
+  const mine = splitWith.has(ME) ? home / n : 0;
+  const ways = `split ${n} way${n > 1 ? 's' : ''}`;
+  $('splitInfo').textContent = !splitWith.has(ME)
+    ? `Not part of your spending (${ways}). ${payer === ME ? 'They owe you the whole amount.' : ''}`.trim()
+    : payer === ME
+      ? `Your share: ${money(mine)}, ${ways}. The rest is owed to you.`
+      : `Your share: ${money(mine)}, ${ways}. You owe ${personName(trip, payer)} ${money(mine)}.`;
+}
+
+// The split to save with an expense: {} when not split, or null (after saying why) if it can't be saved.
+function readSplit(trip, category) {
+  const blank = { paidBy: undefined, split: undefined };
+  if (!trip?.people?.length || category === CASH || !$('splitOn').checked) return blank;
+  const ids = people(trip).map(p => p.id).filter(id => splitWith.has(id)); // in trip order
+  const paidBy = $('paidBy').value || ME;
+  if (!ids.length) { toast('Tap who shared it, or turn off Split'); return null; }
+  if (paidBy === ME && ids.length === 1 && ids[0] === ME) return blank; // just you: not a split
+  return { paidBy, split: ids };
+}
+
+$('splitOn').addEventListener('change', () => { if (!$('splitOn').checked) splitWith = new Set(); renderSplitUI(); });
+$('paidBy').addEventListener('change', updateSplitInfo);
+$('splitWith').addEventListener('click', e => {
+  const b = e.target.closest('[data-person]');
+  if (!b) return;
+  const id = b.dataset.person;
+  splitWith.has(id) ? splitWith.delete(id) : splitWith.add(id);
+  b.classList.toggle('on', splitWith.has(id));
+  b.setAttribute('aria-pressed', splitWith.has(id));
+  updateSplitInfo();
+});
+['amount', 'rate'].forEach(id => $(id).addEventListener('input', updateSplitInfo));
+
 // ---------- Trips ----------
 
 function resetTripForm() {
@@ -821,6 +967,28 @@ function resetTripForm() {
 
 $('tripCancel').addEventListener('click', resetTripForm);
 
+// Turns "Alex, Sam" into the trip's people, keeping each existing person's id so their
+// splits still point at them. Refuses to drop someone who is in a split or payback.
+function readPeople(text, trip) {
+  const old = trip?.people || [];
+  const seen = new Set();
+  const list = [];
+  for (const raw of text.split(',')) {
+    const name = raw.trim().slice(0, 30);
+    const key = name.toLowerCase();
+    if (!name || seen.has(key) || ['me', 'you', 'myself'].includes(key)) continue; // you're always included
+    seen.add(key);
+    list.push(old.find(p => p.name.toLowerCase() === key) || { id: uid(), name });
+  }
+  for (const p of old) {
+    if (list.some(x => x.id === p.id)) continue;
+    const used = state.expenses.some(e => e.tripId === trip.id && (e.paidBy === p.id || e.split?.includes(p.id)))
+      || state.settlements.some(x => x.tripId === trip.id && (x.from === p.id || x.to === p.id));
+    if (used) { toast(`${p.name} is in split expenses on this trip, so can't be removed`); return null; }
+  }
+  return list;
+}
+
 $('tripForm').addEventListener('submit', e => {
   e.preventDefault();
   const id = $('tripEditId').value;
@@ -831,6 +999,10 @@ $('tripForm').addEventListener('submit', e => {
     currency: $('tripCurrency').value,
   };
   if (!data.name) return;
+  const trip = id ? tripById(id) : null;
+  const ppl = readPeople($('tripPeople').value, trip);
+  if (!ppl) return;
+  data.people = ppl;
   if (id) {
     state.trips = state.trips.map(t => t.id === id ? { ...t, ...data } : t);
   } else {
@@ -852,6 +1024,7 @@ function editTrip(id) {
   $('tripStart').value = t.start || '';
   $('tripEnd').value = t.end || '';
   fillSelect($('tripCurrency'), Rates.currencies(), t.currency);
+  $('tripPeople').value = (t.people || []).map(p => p.name).join(', ');
   $('tripSaveBtn').textContent = 'Update trip';
   $('tripCancel').hidden = false;
   $('tripName').focus();
@@ -864,6 +1037,7 @@ function deleteTrip(id) {
   if (!confirm(`Delete "${t.name}" and its ${n} expense(s)? This can't be undone.`)) return;
   state.trips = state.trips.filter(x => x.id !== id);
   state.expenses = state.expenses.filter(e => e.tripId !== id);
+  state.settlements = state.settlements.filter(x => x.tripId !== id);
   if (state.activeTripId === id) state.activeTripId = state.trips[0]?.id || null;
   save();
   resetExpenseForm();
@@ -878,7 +1052,7 @@ function renderTrips() {
     return `<div class="list-item ${t.id === state.activeTripId ? 'active-trip' : ''}">
       <div class="main" data-select="${t.id}" style="cursor:pointer">
         <div class="title">${esc(t.name)}${t.id === state.activeTripId ? ' ✓' : ''}</div>
-        <div class="sub">${t.builtin ? 'Daily spending · ' : ''}${esc(t.currency)}${dates ? ' · ' + dates : ''}</div>
+        <div class="sub">${t.builtin ? 'Daily spending · ' : ''}${esc(t.currency)}${dates ? ' · ' + dates : ''}${t.people?.length ? ' · with ' + esc(t.people.map(p => p.name).join(', ')) : ''}</div>
       </div>
       <div class="amt">${money(spend)}</div>
       <button class="icon-btn" data-edit-trip="${t.id}">Edit</button>
@@ -904,12 +1078,13 @@ function renderTrips() {
           const m = markup(e);
           feeTxt += ` · bank ${money(e.statementAmount)}` + (Math.abs(m) >= 0.005 ? ` (${m > 0 ? '+' : '−'}${money(Math.abs(m))})` : ' ✓');
         } else if (foreign) feeTxt += ' · not checked';
+        const split = splitText(e);
         return `<div class="list-item">
           <div class="main" data-edit="${e.id}" style="cursor:pointer">
             <div class="title">${esc(e.note || e.category)}</div>
-            <div class="sub">${esc(e.category)}${feeTxt}</div>
+            <div class="sub">${esc(e.category)}${feeTxt}${split ? ' · ' + esc(split) : ''}</div>
           </div>
-          <div class="amt">${money(e.amount, e.currency)}${foreign ? `<small>${money(e.homeAmount)}</small>` : ''}</div>
+          <div class="amt">${money(e.amount, e.currency)}${split ? `<small>yours ${money(shareOf(e))}</small>` : foreign ? `<small>${money(e.homeAmount)}</small>` : ''}</div>
           <button class="icon-btn danger" data-del="${e.id}" aria-label="Delete expense">✕</button>
         </div>`;
       }).join('');
@@ -966,7 +1141,54 @@ function bankSection(exps, t) {
   </div>${btn}`;
 }
 
-$('summary').addEventListener('click', e => { if (e.target.id === 'openReconcile') showView('reconcile'); });
+let suggested = []; // the payments shown in Balances, for Settle up
+
+// Who owes whom on a trip, with Settle up, and the paybacks recorded so far.
+function balanceSection(trip) {
+  if (!trip?.people?.length) return '';
+  const net = balances(trip);
+  suggested = settleUp(net);
+  const mine = Math.round((net[ME] || 0) * 100) / 100;
+  const subject = id => id === ME ? 'You' : esc(personName(trip, id));
+  const object = id => id === ME ? 'you' : esc(personName(trip, id));
+  const rows = suggested.map((p, i) => `<div class="list-item balance-row">
+      <div class="main"><div class="title">${subject(p.from)} ${p.from === ME ? 'owe' : 'owes'} ${object(p.to)} ${money(p.amount)}</div></div>
+      <button type="button" class="icon-btn" data-settle="${i}">Settle up</button>
+    </div>`).join('');
+  const paid = state.settlements.filter(x => x.tripId === trip.id).sort((a, b) => b.date.localeCompare(a.date));
+  const paidRows = paid.map(x => `<div class="list-item paybacks">
+      <div class="main"><div class="sub">${fmtDate(x.date)} · ${subject(x.from)} paid ${object(x.to)} ${money(x.amount)}</div></div>
+      <button type="button" class="icon-btn danger" data-unsettle="${x.id}" aria-label="Remove this payback">✕</button>
+    </div>`).join('');
+  const label = mine > 0 ? 'Owed to you' : mine < 0 ? 'You owe' : 'Your balance';
+  return `<h2>Balances</h2>
+    <div class="stats"><div class="stat"><div class="label">${label}</div><div class="value">${mine ? money(Math.abs(mine)) : 'Settled'}</div></div></div>
+    ${rows || '<p class="hint">All settled up.</p>'}
+    ${paidRows ? `<div class="split-label">Paybacks</div>${paidRows}` : ''}`;
+}
+
+$('summary').addEventListener('click', e => {
+  if (e.target.id === 'openReconcile') { showView('reconcile'); return; }
+  const trip = activeTrip();
+  const s = e.target.closest('[data-settle]');
+  if (s && trip) {
+    const p = suggested[+s.dataset.settle];
+    const who = id => id === ME ? 'you' : personName(trip, id);
+    if (!p || !confirm(`Record that ${who(p.from)} paid ${who(p.to)} ${money(p.amount)}?`)) return;
+    state.settlements.push({ id: uid(), tripId: trip.id, date: todayStr(), from: p.from, to: p.to, amount: p.amount });
+    save();
+    renderSummary();
+    toast('Payback recorded');
+    return;
+  }
+  const u = e.target.closest('[data-unsettle]');
+  if (u && confirm('Remove this payback? The balance goes back to what it was.')) {
+    state.settlements = state.settlements.filter(x => x.id !== u.dataset.unsettle);
+    save();
+    renderSummary();
+    toast('Payback removed');
+  }
+});
 $('reconcileBack').addEventListener('click', () => showView('summary'));
 
 // ---------- Reconcile ----------
@@ -974,7 +1196,7 @@ $('reconcileBack').addEventListener('click', () => showView('summary'));
 function reconcileExpenses() {
   const trip = activeTrip();
   return trip ? state.expenses
-    .filter(e => e.tripId === trip.id && e.currency !== state.home)
+    .filter(e => e.tripId === trip.id && e.currency !== state.home && (e.paidBy || ME) === ME) // only your card's charges
     .sort((a, b) => a.date.localeCompare(b.date)) : [];
 }
 
@@ -1025,7 +1247,7 @@ $('reconcileList').addEventListener('input', ev => {
 // Spend per category. Withdrawn cash is left out; ATM fees and bank markup get their own lines.
 function categoryRows(exps, t = totals(exps)) {
   const cat = {};
-  exps.forEach(e => { if (e.category !== CASH) cat[e.category] = (cat[e.category] || 0) + e.homeAmount; });
+  exps.forEach(e => { if (e.category !== CASH) cat[e.category] = (cat[e.category] || 0) + e.homeAmount * shareFraction(e); });
   if (t.fees) cat['ATM fees'] = t.fees;
   if (Math.abs(t.bank) > 0.005) cat['Bank markup'] = t.bank;
   return Object.entries(cat).map(([label, value]) => ({ label, value })).sort((a, b) => b.value - a.value);
@@ -1048,7 +1270,7 @@ function renderSummary() {
   const wk = {};
   exps.forEach(e => {
     const w = weekStart(e.date);
-    wk[w] = (wk[w] || 0) + cost(e);
+    wk[w] = (wk[w] || 0) + shareOf(e);
   });
   const weekRows = Object.keys(wk).sort().map(w => ({ label: 'Week of ' + fmtDate(w, { month: 'short', day: 'numeric' }), value: wk[w] }));
 
@@ -1058,8 +1280,9 @@ function renderSummary() {
     <div class="stat"><div class="label">ATM fees</div><div class="value">${money(t.fees)}</div></div>
     <div class="stat"><div class="label">Cash withdrawn</div><div class="value">${money(t.cash)}</div></div>
   </div>
+  ${summaryScope === 'trip' ? balanceSection(trip) : ''}
   ${bankSection(exps, t)}
-  <p class="hint">Cash withdrawn isn't added to the total — log what you buy with the cash instead. ATM fees and bank markup are included.</p>
+  <p class="hint">Cash withdrawn isn't added to the total — log what you buy with the cash instead. ATM fees and bank markup are included.${exps.some(e => e.split?.length) ? ' Split expenses count your share only.' : ''}</p>
   <h2>By week</h2>${bars(weekRows)}
   <h2>By category</h2>${bars(catRows)}`;
 
@@ -1118,10 +1341,11 @@ function reportData() {
 function groupRows(exps) {
   const byTrip = {}, byCur = {};
   for (const e of exps) {
-    byTrip[e.tripId] = (byTrip[e.tripId] || 0) + cost(e);
+    byTrip[e.tripId] = (byTrip[e.tripId] || 0) + shareOf(e);
     const c = (byCur[e.currency] ||= { local: 0, home: 0, n: 0 });
-    c.local += e.amount + (e.atmFee || 0);
-    c.home += e.homeAmount + (e.homeFee || 0);
+    const f = shareFraction(e); // your share of what was paid in this currency
+    c.local += (e.amount + (e.atmFee || 0)) * f;
+    c.home += (e.homeAmount + (e.homeFee || 0)) * f;
     c.n++;
   }
   return {
@@ -1184,7 +1408,7 @@ function renderReport() {
       items.map(e => {
         const foreign = e.currency !== state.home;
         const bits = [multiTrip && tripName(e.tripId), e.category, e.atmFee && `fee ${money(e.atmFee, e.currency)}`,
-          e.statementAmount != null && `bank ${money(e.statementAmount)}`].filter(Boolean).map(esc);
+          e.statementAmount != null && `bank ${money(e.statementAmount)}`, splitText(e), e.split?.length && `yours ${money(shareOf(e))}`].filter(Boolean).map(esc);
         return `<div class="list-item"><div class="main">
             <div class="title">${esc(e.note || e.category)}</div>
             <div class="sub">${bits.join(' · ')}</div>
@@ -1263,13 +1487,16 @@ $('exportDetailsCsv').addEventListener('click', async () => {
   const { exps, title } = reportData();
   const H = state.home;
   const rows = [['Date', 'Trip', 'Category', 'Note', 'Amount', 'Currency', `Rate (per 1 ${H})`, `Amount (${H})`,
-    'ATM fee', `ATM fee (${H})`, `Statement (${H})`, `Bank markup (${H})`, `Cost (${H})`]];
+    'ATM fee', `ATM fee (${H})`, `Statement (${H})`, `Bank markup (${H})`, `Cost (${H})`, 'Paid by', 'Shared with', `Your share (${H})`]];
   for (const e of exps) {
     rows.push([e.date, tripName(e.tripId), e.category, e.note, e.amount, e.currency, +(+e.rate).toPrecision(8), n2(e.homeAmount),
       e.atmFee || '', e.homeFee ? n2(e.homeFee) : '', n2(e.statementAmount),
-      e.statementAmount != null ? n2(markup(e)) : '', n2(cost(e))]);
+      e.statementAmount != null ? n2(markup(e)) : '', n2(cost(e)),
+      e.split?.length ? personName(tripById(e.tripId), e.paidBy || ME) : '',
+      e.split?.length ? e.split.map(id => personName(tripById(e.tripId), id)).join('; ') : '',
+      n2(shareOf(e))]);
   }
-  rows.push(['Total', '', '', '', '', '', '', '', '', '', '', '', n2(totals(exps).spend)]);
+  rows.push(['Total', '', '', '', '', '', '', '', '', '', '', '', '', '', '', n2(totals(exps).spend)]);
   if (await download(csv(rows), reportFileName('details', title))) toast(`Exported ${exps.length} expenses`);
 });
 
@@ -1321,6 +1548,7 @@ $('homeCurrency').addEventListener('change', async e => {
     if (x.statementAmount != null) x.statementAmount = round2(x.statementAmount * factor);
     x.rate = x.rate / factor;
   });
+  state.settlements.forEach(x => { x.amount = round2(x.amount * factor); });
   state.trips.forEach(t => { if (t.builtin && t.currency === oldHome) t.currency = newHome; });
   state.home = newHome;
   save();

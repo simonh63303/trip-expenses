@@ -52,6 +52,16 @@ Tap **Scan receipt** on the Add tab to open the camera, or **From photos** to us
 - Dates like 03/04/2026 are read month-first (US), unless that gives an impossible or future date.
 - The first scan downloads the reader (about 7 MB). After that, scanning works offline. The photo itself is not kept.
 
+### Splitting costs
+Add the people on a trip under **Trips → Edit → Who's coming, besides you** (e.g. "Alex, Sam"). You're always included.
+
+- On the Add tab, tick **Split this expense**, choose who **Paid by**, and tap who it's **Shared with**. It divides equally. The note under it shows your share and who owes whom. Cash withdrawals can't be split; split what you buy with the cash.
+- Totals everywhere (Summary, Report, CSV, the trip list) count **your share only**. A $90 dinner split three ways adds $30 to your spending.
+- **Summary → Balances** (This trip) shows who owes whom, using the fewest payments. **Settle up** records a payback after asking; the ✕ beside a payback undoes it.
+- Someone in a split can't be removed from the trip. The CSV details add Paid by, Shared with and Your share columns.
+
+The other people don't need the app. Everything is entered and kept on your phone.
+
 ### Cash and ATM fees
 The withdrawn cash is **not** counted as spending, because you log what you buy with it. The ATM fee **is** counted. This avoids counting the same money twice.
 
@@ -81,6 +91,7 @@ The browser's clock is frozen at 19 Nov 2026 so date checks give the same answer
 | `tests/helpers.js` | Shared setup: frozen clock, sample data, a drawn receipt photo |
 | `parser.test.js` | Finding the total, date and shop name in receipt text |
 | `receipts.test.js` | Real receipts (Costco, USPS, Dierbergs) from saved reader output, private details removed |
+| `split.test.js` | Splitting: people on a trip, your share in totals, balances, Settle up, paybacks, CSV |
 | `scan.test.js` | Upgrading old data, a real OCR scan, To sort, scanning offline |
 | `camera.test.js` | Scan receipt opens the camera; From photos opens the picker |
 | `backup.test.js` | When the reminder shows, Later, the Share sheet |
