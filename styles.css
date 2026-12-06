@@ -153,6 +153,15 @@ summary { cursor: pointer; color: var(--muted); font-size: .9rem; }
 #deleteRow { margin-top: 8px; }
 .link-btn { border: none; background: none; color: var(--accent); padding: 0; min-height: 36px; margin: 0; font-size: .9rem; text-decoration: underline; text-underline-offset: 3px; }
 
+/* Splitting an expense, and balances */
+.split { margin: 10px 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
+.split .check { display: flex; align-items: center; gap: 10px; margin: 4px 0; color: var(--text); }
+.split .check input { width: 22px; min-height: 22px; height: 22px; margin: 0; accent-color: var(--accent); }
+.split-label { font-size: .9rem; color: var(--muted); margin: 6px 0; }
+.split #splitInfo { margin: 8px 0 4px; }
+.balance-row .title { white-space: normal; }
+.paybacks .sub { font-size: .85rem; }
+
 /* Backup reminder */
 .nudge { background: var(--card); border: 1px solid var(--danger); border-radius: 12px; padding: 10px 12px; margin-bottom: 12px; }
 .nudge p { margin: 0; font-size: .9rem; }
